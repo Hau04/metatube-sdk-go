@@ -952,45 +952,27 @@ func TestJavDB_NoTokenHeader(t *testing.T) {
 // public app key, returning server-issued credentials.
 
 func TestDeviceRegistration(t *testing.T) {
-
 	stub := &apiStub{}
-
 	stub.start(t)
 
 	deviceMu.Lock()
-
 	saved := deviceCreds
-
 	deviceCreds = nil
-
 	deviceMu.Unlock()
-
 	t.Cleanup(func() {
-
 		deviceMu.Lock()
-
 		deviceCreds = saved
-
 		deviceMu.Unlock()
-
 	})
 
 	creds, err := registerDevice()
-
 	require.NoError(t, err)
-
 	assert.Equal(t, "stub-device", creds.DeviceID)
-
 	assert.Equal(t, "stub-secret", creds.DeviceSecret)
 
 	require.Equal(t, []string{"/api/v2/devices"}, stub.recordedPaths())
-
 	assert.Equal(t, appKeyID, stub.recordedHeaderGet(0, headerKey))
-
 	assert.Empty(t, stub.recordedHeaderGet(0, headerDevice))
-
 	assert.Regexp(t, `^[0-9a-f]{64}$`, stub.recordedHeaderGet(0, headerSign))
-
 	assert.Equal(t, appUserAgent, stub.recordedHeaderGet(0, "User-Agent"))
-
 }
