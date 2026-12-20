@@ -8,8 +8,6 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
-	"regexp"
-	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -24,6 +22,27 @@ func TestMain(m *testing.M) {
 	// Keep rewrites off the network for the whole package. Tests that need a
 	// cold cache clear it themselves.
 	setWebImagePrefix(fallbackWebImagePrefix)
+
+	// Register a device once for the whole package so individual tests never
+	// see /api/v2/devices in their recorded request paths.
+	reg := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"success":1,"action":null,"message":null,`+
+			`"data":{"device_id":"main-device","device_secret":"main-secret","server_time":1}}`)
+	}))
+	origHost := apiHost
+	apiHost = reg.URL
+	creds, err := registerDevice()
+	apiHost = origHost
+	reg.Close()
+	if err != nil {
+		_, _ = fmt.Fprintf(os.Stderr, "device registration failed: %v\n", err)
+		os.Exit(1)
+	}
+	deviceMu.Lock()
+	deviceCreds = creds
+	deviceMu.Unlock()
+
 	os.Exit(m.Run())
 }
 
@@ -168,6 +187,9 @@ func (s *apiStub) start(t *testing.T) {
 				return
 			}
 			_, _ = io.WriteString(w, s.startup)
+		case "/api/v2/devices":
+			_, _ = io.WriteString(w, `{"success":1,"action":null,"message":null,`+
+				`"data":{"device_id":"stub-device","device_secret":"stub-secret","server_time":1}}`)
 		case fmt.Sprintf(apiMoviePath, "82BkzE"):
 			if s.detailStatus != 0 {
 				w.WriteHeader(s.detailStatus)
@@ -216,25 +238,28 @@ func (s *apiStub) recordedHeaderGet(i int, key string) string {
 
 // TestJDSignature pins the signature algorithm against a golden vector. The
 // expected value was reproduced independently from the published algorithm.
-func TestJDSignature(t *testing.T) {
-	const want = "1784134914.lpw6vgqzsp.85b53cc0034eff62f361723615a3b8e3"
-	assert.Equal(t, want, jdSignature(1784134914))
+// TestSignRequest pins the X-JD v2 payload construction against a
+// known-answer vector computed independently with Python's hmac module.
+func TestSignRequest(t *testing.T) {
+	const want = "093160815d4d56faf57a8deccafba76f3a333a61e27f1be8999e277ac366a969"
+	got := signRequest("device-1", "secret-1", "GET", "/api/v2/search",
+		"page=1&q=x", nil, 1700000000, "00112233445566778899aabbccddeeff")
+	assert.Equal(t, want, got)
 }
 
-// TestJDSignatureFormat checks the header shape and that the timestamp tracks
-// the clock, since the API rejects stale signatures.
-func TestJDSignatureFormat(t *testing.T) {
-	before := time.Now().Unix()
-	sig := jdSignature(time.Now().Unix())
-	after := time.Now().Unix()
+// TestSignRequest_Register pins the registration variant, which signs with
+// the public app key id instead of a device id.
+func TestSignRequest_Register(t *testing.T) {
+	const want = "06ad3ce464950f66406d92326433fc074d112d972a7a88633b34b390b1d4bf14"
+	got := signRequest(appKeyID, appKey, "POST", "/api/v2/devices",
+		"", nil, 1700000000, "00112233445566778899aabbccddeeff")
+	assert.Equal(t, want, got)
+}
 
-	m := regexp.MustCompile(`^([0-9]+)\.lpw6vgqzsp\.([0-9a-f]{32})$`).FindStringSubmatch(sig)
-	require.Len(t, m, 3, "unexpected signature shape: %q", sig)
-
-	ts, err := strconv.ParseInt(m[1], 10, 64)
+func TestRandomNonce(t *testing.T) {
+	nonce, err := randomNonce()
 	require.NoError(t, err)
-	assert.True(t, ts >= before, "timestamp %d is older than the request (%d)", ts, before)
-	assert.True(t, ts <= after, "timestamp %d is in the future (%d)", ts, after)
+	assert.Regexp(t, `^[0-9a-f]{32}$`, nonce)
 }
 
 func TestLooksLikeMovieID(t *testing.T) {
@@ -477,8 +502,8 @@ func TestGetMovieInfoByID_InternalID(t *testing.T) {
 	assertAppIdentity(t, stub, 0)
 	assert.Equal(t, appUserAgent, stub.recordedHeaderGet(0, "User-Agent"))
 	assert.Equal(t, appAcceptLanguage, stub.recordedHeaderGet(0, "Accept-Language"))
-	assert.Regexp(t, `^[0-9]+\.lpw6vgqzsp\.[0-9a-f]{32}$`,
-		stub.recordedHeaderGet(0, "jdsignature"))
+	assert.Regexp(t, `^[0-9a-f]{64}$`, stub.recordedHeaderGet(0, headerSign))
+	assert.Equal(t, "main-device", stub.recordedHeaderGet(0, headerDevice))
 }
 
 // TestGetMovieInfoByID_PrintedNumber checks the two-step path: a printed
@@ -501,8 +526,10 @@ func TestGetMovieInfoByID_PrintedNumber(t *testing.T) {
 	// official Android app, and advertise the Flutter/Dart UA the app sends.
 	require.Equal(t, 2, stub.recordedCount())
 	for i := 0; i < 2; i++ {
-		assert.Regexp(t, `^[0-9]+\.lpw6vgqzsp\.[0-9a-f]{32}$`,
-			stub.recordedHeaderGet(i, "jdsignature"), "request %d is unsigned", i)
+		assert.Regexp(t, `^[0-9a-f]{64}$`,
+			stub.recordedHeaderGet(i, headerSign), "request %d is unsigned", i)
+		assert.Equal(t, "main-device", stub.recordedHeaderGet(i, headerDevice),
+			"request %d missing device header", i)
 		assert.Equal(t, "application/json", stub.recordedHeaderGet(i, "accept"))
 		assert.Equal(t, appUserAgent, stub.recordedHeaderGet(i, "User-Agent"),
 			"request %d missing app user-agent", i)
@@ -846,8 +873,8 @@ func TestRewriteImageURL_LoadsPrefixFromStartup(t *testing.T) {
 		}
 	}
 	require.Len(t, startups, 1, "startup should be fetched once and cached")
-	assert.Regexp(t, `^[0-9]+\.lpw6vgqzsp\.[0-9a-f]{32}$`,
-		stub.recordedHeaderGet(startups[0], "jdsignature"))
+	assert.Regexp(t, `^[0-9a-f]{64}$`,
+		stub.recordedHeaderGet(startups[0], headerSign))
 	assertAppIdentity(t, stub, startups[0])
 }
 
@@ -898,7 +925,7 @@ func TestJavDB_TokenHeader(t *testing.T) {
 	require.Equal(t, 1, stub.recordedCount())
 	assert.Equal(t, "Bearer test-jwt-token", stub.recordedHeaderGet(0, "Authorization"))
 	// The signature must still be present alongside the token.
-	assert.Regexp(t, `^[0-9]+\.lpw6vgqzsp\.[0-9a-f]{32}$`, stub.recordedHeaderGet(0, "jdsignature"))
+	assert.Regexp(t, `^[0-9a-f]{64}$`, stub.recordedHeaderGet(0, headerSign))
 }
 
 // TestJavDB_NoTokenHeader checks that requests stay anonymous when the
@@ -918,4 +945,54 @@ func TestJavDB_NoTokenHeader(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 1, stub.recordedCount())
 	assert.Empty(t, stub.recordedHeaderGet(0, "Authorization"))
+}
+
+// TestDeviceRegistration covers the anonymous one-shot registration the API
+
+// requires before any signed request: POST /api/v2/devices signed with the
+
+// public app key, returning server-issued credentials.
+
+func TestDeviceRegistration(t *testing.T) {
+
+	stub := &apiStub{}
+
+	stub.start(t)
+
+	deviceMu.Lock()
+
+	saved := deviceCreds
+
+	deviceCreds = nil
+
+	deviceMu.Unlock()
+
+	t.Cleanup(func() {
+
+		deviceMu.Lock()
+
+		deviceCreds = saved
+
+		deviceMu.Unlock()
+
+	})
+
+	creds, err := registerDevice()
+
+	require.NoError(t, err)
+
+	assert.Equal(t, "stub-device", creds.DeviceID)
+
+	assert.Equal(t, "stub-secret", creds.DeviceSecret)
+
+	require.Equal(t, []string{"/api/v2/devices"}, stub.recordedPaths())
+
+	assert.Equal(t, appKeyID, stub.recordedHeaderGet(0, headerKey))
+
+	assert.Empty(t, stub.recordedHeaderGet(0, headerDevice))
+
+	assert.Regexp(t, `^[0-9a-f]{64}$`, stub.recordedHeaderGet(0, headerSign))
+
+	assert.Equal(t, appUserAgent, stub.recordedHeaderGet(0, "User-Agent"))
+
 }

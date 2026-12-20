@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -143,6 +144,7 @@ func (javdb *JavDB) getMovieInfoByMovieID(movieID string) (info *model.MovieInfo
 	c := javdb.ClonedCollector()
 
 	c.OnResponse(func(r *colly.Response) {
+		err = nil // a replayed request must not inherit the previous attempt's error
 		var resp movieResponse
 		if e := json.Unmarshal(r.Body, &resp); e != nil {
 			err = fmt.Errorf("javdb: failed to parse the movie response: %w", e)
@@ -202,6 +204,7 @@ func (javdb *JavDB) SearchMovie(keyword string) (results []*model.MovieSearchRes
 	c := javdb.ClonedCollector()
 
 	c.OnResponse(func(r *colly.Response) {
+		err = nil // a replayed request must not inherit the previous attempt's error
 		var resp searchResponse
 		if e := json.Unmarshal(r.Body, &resp); e != nil {
 			err = fmt.Errorf("javdb: failed to parse the search response: %w", e)
@@ -403,6 +406,7 @@ func (javdb *JavDB) fetchWebImagePrefix() (prefix string, err error) {
 	c := javdb.ClonedCollector()
 
 	c.OnResponse(func(r *colly.Response) {
+		err = nil // a replayed request must not inherit the previous attempt's error
 		var resp startupResponse
 		if e := json.Unmarshal(r.Body, &resp); e != nil {
 			err = fmt.Errorf("javdb: failed to parse the startup response: %w", e)
@@ -447,10 +451,10 @@ const tokenEnv = "JAVDB_TOKEN"
 // do performs a signed GET request against the JavDB app API.
 //
 // Every request carries the official Android app's identification (channel,
-// version, platform, device) as query parameters, plus the time-based
-// jdsignature header and the Flutter/Dart User-Agent the app itself sends.
-// When JAVDB_TOKEN is set it is attached as a Bearer token, which the API
-// has required for anonymous traffic since December 2026.
+// version, platform, device) as query parameters and is signed with the
+// process-wide device credentials (see device.go, signature.go). When
+// JAVDB_TOKEN is set it is attached as a Bearer token; routes such as
+// search require a logged-in account since December 2026.
 func (javdb *JavDB) do(c *colly.Collector, endpoint string, params url.Values) error {
 	q := appIdentity()
 	for key, values := range params {
@@ -458,20 +462,66 @@ func (javdb *JavDB) do(c *colly.Collector, endpoint string, params url.Values) e
 			q.Add(key, value)
 		}
 	}
-	requestURL := apiHost + endpoint + "?" + q.Encode()
+	creds, err := getDeviceCredentials()
+	if err != nil {
+		return err
+	}
+	return javdb.doSigned(c, endpoint, q, creds, false)
+}
+
+// doSigned issues one request with the given device credentials. When the
+// API answers with the DeviceExpired action the credentials are dropped, a
+// fresh device is registered and the request is replayed once - mirroring
+// the recovery in FlanChanXwO/javdb-cli (MIT).
+func (javdb *JavDB) doSigned(c *colly.Collector, endpoint string, q url.Values, creds *deviceCredentials, retried bool) error {
+	query := q.Encode()
+	ts := time.Now().Unix()
+	nonce, err := randomNonce()
+	if err != nil {
+		return fmt.Errorf("javdb: generate request nonce: %w", err)
+	}
+
+	// Watch this attempt for DeviceExpired. Handlers run in registration
+	// order, so the caller's parser (registered first) still observes the
+	// response; after a replay its error is overwritten by the fresh
+	// response because each OnResponse starts by clearing err.
+	expired := new(bool)
+	c.OnResponse(func(r *colly.Response) {
+		var env apiEnvelope
+		if json.Unmarshal(r.Body, &env) == nil && env.Action == "DeviceExpired" {
+			*expired = true
+		}
+	})
 
 	headers := http.Header{}
-	headers.Set("jdsignature", jdSignature(time.Now().Unix()))
+	headers.Set(headerTS, strconv.FormatInt(ts, 10))
+	headers.Set(headerNonce, nonce)
+	headers.Set(headerSign, signRequest(creds.DeviceID, creds.DeviceSecret,
+		http.MethodGet, endpoint, query, nil, ts, nonce))
+	headers.Set(headerDevice, creds.DeviceID)
 	headers.Set("accept", "application/json")
 	headers.Set("accept-language", appAcceptLanguage)
-	// The header map replaces the collector's, so the Flutter/Dart UA must
-	// be set explicitly; otherwise colly would fill in a randomised browser
-	// agent that the API has never been shown to accept.
+	// The header map replaces the collector's, so the Dart UA must be set
+	// explicitly; otherwise colly would fill in a randomised browser agent
+	// that the API has never been shown to accept.
 	headers.Set("user-agent", appUserAgent)
 	if token := strings.TrimSpace(os.Getenv(tokenEnv)); token != "" {
 		headers.Set("Authorization", "Bearer "+token)
 	}
-	return c.Request(http.MethodGet, requestURL, nil, nil, headers)
+
+	requestURL := apiHost + endpoint + "?" + query
+	if err := c.Request(http.MethodGet, requestURL, nil, nil, headers); err != nil {
+		return err
+	}
+	if *expired && !retried {
+		invalidateDevice()
+		fresh, err := getDeviceCredentials()
+		if err != nil {
+			return err
+		}
+		return javdb.doSigned(c, endpoint, q, fresh, true)
+	}
+	return nil
 }
 
 func init() {
