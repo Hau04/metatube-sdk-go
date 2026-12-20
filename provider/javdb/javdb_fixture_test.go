@@ -886,7 +886,6 @@ func TestFetcherSendsReferer(t *testing.T) {
 	assert.Equal(t, "https://javdb.com/", referer)
 }
 
-
 // TestJavDB_TokenHeader checks that JAVDB_TOKEN is attached as a Bearer
 // token on every API request when set.
 func TestJavDB_TokenHeader(t *testing.T) {
