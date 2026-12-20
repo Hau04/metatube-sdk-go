@@ -42,8 +42,15 @@ func routingHandler(t *testing.T) http.HandlerFunc {
 	listing := serveFile(t, "testdata/listing.html")
 	return func(w http.ResponseWriter, r *http.Request) {
 		switch {
+		case strings.HasPrefix(r.URL.Path, "/articles/7777777"):
+			// A Cloudflare interstitial served with HTTP 200.
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(`<!DOCTYPE html><html lang="en-US"><head><title>Just a moment...</title></head><body><div id="cf-chl-widget-x"></div></body></html>`))
 		case strings.HasPrefix(r.URL.Path, "/articles/"):
 			article(w, r)
+		case r.URL.Query().Get("keyword") == "challenge":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(`<!DOCTYPE html><html lang="en-US"><head><title>Just a moment...</title></head><body><div id="cf-chl-widget-x"></div></body></html>`))
 		case r.URL.Query().Get("keyword") == "5026496":
 			search(w, r)
 		case r.URL.Query().Get("keyword") == "heyzo-1234",
@@ -165,6 +172,21 @@ func TestFD2PPV_SearchMovie(t *testing.T) {
 	// No results at all.
 	_, err = p.SearchMovie("empty")
 	assert.Error(t, err)
+}
+
+func TestFD2PPV_CloudflareChallenge(t *testing.T) {
+	p := newFixtureProvider(t, routingHandler(t))
+
+	// Direct article fetch that hits the interstitial must report the
+	// challenge, not a misleading "info not found".
+	_, err := p.GetMovieInfoByID("7777777")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "cloudflare")
+
+	// Same for the search path.
+	_, err = p.SearchMovie("challenge")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "cloudflare")
 }
 
 func TestFD2PPV_ParseMovieIDFromURL(t *testing.T) {

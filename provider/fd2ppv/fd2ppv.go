@@ -3,6 +3,7 @@ package fd2ppv
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/url"
 	"regexp"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"golang.org/x/text/language"
 
 	"github.com/metatube-community/metatube-sdk-go/common/parser"
+	mterrors "github.com/metatube-community/metatube-sdk-go/errors"
 	"github.com/metatube-community/metatube-sdk-go/model"
 	"github.com/metatube-community/metatube-sdk-go/provider"
 	"github.com/metatube-community/metatube-sdk-go/provider/fc2/fc2util"
@@ -35,6 +37,28 @@ const (
 	searchURL = "https://fd2ppv.cc/?keyword=%s"
 )
 
+// fd2ppv.cc sits behind Cloudflare. Requests that look like a real
+// browser navigate get through far more often than colly's randomised
+// default UA, so the full header set is pinned.
+const browserUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+var browserHeaders = map[string]string{
+	"Accept":                    "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
+	"Accept-Language":           "ja,en;q=0.9",
+	"Sec-Fetch-Dest":            "document",
+	"Sec-Fetch-Mode":            "navigate",
+	"Sec-Fetch-Site":            "none",
+	"Sec-Fetch-User":            "?1",
+	"Upgrade-Insecure-Requests": "1",
+}
+
+// errChallenge reports a Cloudflare interstitial instead of the real page,
+// so logs say "challenge" rather than a misleading "info not found".
+var errChallenge = mterrors.New(http.StatusServiceUnavailable,
+	"fd2ppv: blocked by cloudflare challenge")
+
+var challengePattern = regexp.MustCompile(`(?i)just a moment|checking your browser|cf-chl-widget|cf_chl_opt`)
+
 var (
 	articlePathPattern  = regexp.MustCompile(`^/articles/(\d+)/?$`)
 	fc2ArticlePattern   = regexp.MustCompile(`contents\.fc2\.com/article/(\d+)`)
@@ -54,7 +78,27 @@ type FD2PPV struct {
 }
 
 func New() *FD2PPV {
-	return &FD2PPV{scraper.NewDefaultScraper(Name, baseURL, Priority, language.Japanese)}
+	return &FD2PPV{scraper.NewDefaultScraper(Name, baseURL, Priority, language.Japanese,
+		scraper.WithUserAgent(browserUserAgent),
+		scraper.WithHeaders(browserHeaders))}
+}
+
+// watchChallenge flags responses that are a Cloudflare interstitial
+// rather than the real page. The returned pointer is set once any
+// response looks like a challenge.
+func watchChallenge(c *colly.Collector) *bool {
+	blocked := new(bool)
+	c.OnResponse(func(r *colly.Response) {
+		switch r.StatusCode {
+		case http.StatusForbidden, http.StatusTooManyRequests, http.StatusServiceUnavailable:
+			*blocked = true
+		default:
+			if r.StatusCode == http.StatusOK && challengePattern.Match(r.Body) {
+				*blocked = true
+			}
+		}
+	})
+	return blocked
 }
 
 func (f *FD2PPV) ParseMovieIDFromURL(rawURL string) (string, error) {
@@ -95,12 +139,15 @@ func (f *FD2PPV) GetMovieInfoByURL(rawURL string) (*model.MovieInfo, error) {
 		Genres:        []string{},
 		PreviewImages: []string{},
 	}
-	c := f.newArticleCollector(info)
+	c, blocked := f.newArticleCollector(info)
 	if err := c.Visit(info.Homepage); err != nil {
 		return nil, err
 	}
+	if *blocked {
+		return nil, errChallenge
+	}
 	if info.Title == "" {
-		// Not found or a Cloudflare challenge page.
+		// Not found or an unrecognised page.
 		return nil, provider.ErrInfoNotFound
 	}
 	return info, nil
@@ -118,6 +165,7 @@ func (f *FD2PPV) searchInfo(keyword string) (*model.MovieInfo, error) {
 	var redirectedID string
 	c := f.ClonedCollector()
 	c.ParseHTTPErrorResponse = true
+	blocked := watchChallenge(c)
 	f.bindArticle(c, info, &redirectedID)
 	c.OnHTML(`h1.work-title`, func(e *colly.HTMLElement) {
 		// Exact-match searches redirect straight to the article page;
@@ -128,6 +176,9 @@ func (f *FD2PPV) searchInfo(keyword string) (*model.MovieInfo, error) {
 	})
 	if err := c.Visit(fmt.Sprintf(searchURL, url.QueryEscape(keyword))); err != nil {
 		return nil, err
+	}
+	if *blocked {
+		return nil, errChallenge
 	}
 	if info.Title != "" && info.ID != "" {
 		info.Homepage = fmt.Sprintf(movieURL, info.ID)
@@ -154,6 +205,7 @@ func (f *FD2PPV) SearchMovie(keyword string) ([]*model.MovieSearchResult, error)
 	)
 	c := f.ClonedCollector()
 	c.ParseHTTPErrorResponse = true
+	blocked := watchChallenge(c)
 	c.OnHTML(`div.artist-card`, func(e *colly.HTMLElement) {
 		if result := f.parseSearchCard(e); result != nil {
 			results = append(results, result)
@@ -166,6 +218,9 @@ func (f *FD2PPV) SearchMovie(keyword string) ([]*model.MovieSearchResult, error)
 	})
 	if err := c.Visit(fmt.Sprintf(searchURL, url.QueryEscape(keyword))); err != nil {
 		return nil, err
+	}
+	if *blocked {
+		return nil, errChallenge
 	}
 	if len(results) == 0 && redirectedID != "" {
 		info, err := f.GetMovieInfoByURL(fmt.Sprintf(movieURL, redirectedID))
@@ -242,12 +297,14 @@ func cardNumber(native, articleID string) string {
 	}
 }
 
-// newArticleCollector binds the article-page parsers, writing into info.
-func (f *FD2PPV) newArticleCollector(info *model.MovieInfo) *colly.Collector {
+// newArticleCollector binds the article-page parsers, writing into info,
+// and returns a flag that reports whether a Cloudflare challenge was hit.
+func (f *FD2PPV) newArticleCollector(info *model.MovieInfo) (*colly.Collector, *bool) {
 	c := f.ClonedCollector()
 	c.ParseHTTPErrorResponse = true
+	blocked := watchChallenge(c)
 	f.bindArticle(c, info, nil)
-	return c
+	return c, blocked
 }
 
 func (f *FD2PPV) bindArticle(c *colly.Collector, info *model.MovieInfo, redirectedID *string) {
