@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
 	"path"
 	"regexp"
 	"strings"
@@ -436,13 +437,20 @@ func (javdb *JavDB) fetchWebImagePrefix() (prefix string, err error) {
 	return prefix, err
 }
 
+// tokenEnv optionally carries a logged-in JavDB session JWT. Since
+// December 2026 the app API rejects anonymous calls (UpgradeRequired /
+// JWTVerificationError) no matter which app_version is sent, so a Bearer
+// token copied from a normal browser login is the credential that restores
+// access; the time-based signature is still sent alongside it.
+const tokenEnv = "JAVDB_TOKEN"
+
 // do performs a signed GET request against the JavDB app API.
 //
 // Every request carries the official Android app's identification (channel,
 // version, platform, device) as query parameters, plus the time-based
 // jdsignature header and the Flutter/Dart User-Agent the app itself sends.
-// No account or cookie is involved: the signature is the only credential,
-// and it is derived from the current time.
+// When JAVDB_TOKEN is set it is attached as a Bearer token, which the API
+// has required for anonymous traffic since December 2026.
 func (javdb *JavDB) do(c *colly.Collector, endpoint string, params url.Values) error {
 	q := appIdentity()
 	for key, values := range params {
@@ -460,6 +468,9 @@ func (javdb *JavDB) do(c *colly.Collector, endpoint string, params url.Values) e
 	// be set explicitly; otherwise colly would fill in a randomised browser
 	// agent that the API has never been shown to accept.
 	headers.Set("user-agent", appUserAgent)
+	if token := strings.TrimSpace(os.Getenv(tokenEnv)); token != "" {
+		headers.Set("Authorization", "Bearer "+token)
+	}
 	return c.Request(http.MethodGet, requestURL, nil, nil, headers)
 }
 

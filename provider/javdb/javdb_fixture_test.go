@@ -885,3 +885,38 @@ func TestFetcherSendsReferer(t *testing.T) {
 	defer resp.Body.Close()
 	assert.Equal(t, "https://javdb.com/", referer)
 }
+
+
+// TestJavDB_TokenHeader checks that JAVDB_TOKEN is attached as a Bearer
+// token on every API request when set.
+func TestJavDB_TokenHeader(t *testing.T) {
+	stub := &apiStub{detail: detailFixture}
+	stub.start(t)
+	t.Setenv(tokenEnv, "test-jwt-token")
+
+	_, err := New().GetMovieInfoByID("82BkzE")
+	require.NoError(t, err)
+	require.Equal(t, 1, stub.recordedCount())
+	assert.Equal(t, "Bearer test-jwt-token", stub.recordedHeaderGet(0, "Authorization"))
+	// The signature must still be present alongside the token.
+	assert.Regexp(t, `^[0-9]+\.lpw6vgqzsp\.[0-9a-f]{32}$`, stub.recordedHeaderGet(0, "jdsignature"))
+}
+
+// TestJavDB_NoTokenHeader checks that requests stay anonymous when the
+// env var is unset or empty.
+func TestJavDB_NoTokenHeader(t *testing.T) {
+	stub := &apiStub{detail: detailFixture}
+	stub.start(t)
+	old, had := os.LookupEnv(tokenEnv)
+	require.NoError(t, os.Unsetenv(tokenEnv))
+	t.Cleanup(func() {
+		if had {
+			_ = os.Setenv(tokenEnv, old)
+		}
+	})
+
+	_, err := New().GetMovieInfoByID("82BkzE")
+	require.NoError(t, err)
+	require.Equal(t, 1, stub.recordedCount())
+	assert.Empty(t, stub.recordedHeaderGet(0, "Authorization"))
+}
