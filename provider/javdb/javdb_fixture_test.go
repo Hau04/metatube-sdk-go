@@ -948,9 +948,7 @@ func TestJavDB_NoTokenHeader(t *testing.T) {
 }
 
 // TestDeviceRegistration covers the anonymous one-shot registration the API
-
 // requires before any signed request: POST /api/v2/devices signed with the
-
 // public app key, returning server-issued credentials.
 
 func TestDeviceRegistration(t *testing.T) {
